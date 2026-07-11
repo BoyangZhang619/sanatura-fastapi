@@ -8,7 +8,7 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
 from services.deepseek import deepseek
-from db import get_user_credits, deduct_credits
+from db import add_credits
 
 router = APIRouter(prefix="/v1/chat", tags=["chat"])
 
@@ -30,21 +30,11 @@ class ChatRequest(BaseModel):
 @router.post("/completions")
 async def chat_completions(req: ChatRequest, http_req: Request):
     """
-    非流式对话。
-    Node.js 调用 /api/ai/ptio/common 和 /api/ai-chat/.../messages 时经过代理到达这里。
-    支持额度扣减：user_id 非零时自动从 user_account.credits 扣减 token 消耗。
+    非流式对话。Node.js 通过 /api/ai 或 /api/ai-chat 代理至此。
     """
-    # 校验 API 配置
     if not deepseek.api_key:
         raise HTTPException(status_code=503, detail="AI 服务未配置")
 
-    # 校验额度
-    if req.user_id:
-        credits = get_user_credits(req.user_id)
-        if credits <= 0:
-            raise HTTPException(status_code=403, detail="额度不足")
-
-    # 调用 DeepSeek
     result = await deepseek.chat(
         messages=req.messages,
         model=req.model,
@@ -53,13 +43,10 @@ async def chat_completions(req: ChatRequest, http_req: Request):
         response_format=req.response_format,
     )
 
-    # 扣减额度
+    # 累计 tokens 用量
     tokens = result["usage"]["total_tokens"]
     if tokens > 0 and req.user_id:
-        try:
-            deduct_credits(req.user_id, tokens)
-        except ValueError as e:
-            raise HTTPException(status_code=403, detail=str(e))
+        add_credits(req.user_id, tokens)
 
     return {
         "success": True,
@@ -74,17 +61,10 @@ async def chat_completions(req: ChatRequest, http_req: Request):
 @router.post("/completions/stream")
 async def chat_completions_stream(req: ChatRequest):
     """
-    SSE 流式对话。
-    每个事件格式：data: {"type":"content"|"reasoning"|"done"|"error", ...}\n\n
-    兼容 Node.js aiController.streamChat 的 SSE 格式。
+    SSE 流式对话。兼容 Node.js aiController.streamChat 格式。
     """
     if not deepseek.api_key:
         raise HTTPException(status_code=503, detail="AI 服务未配置")
-
-    if req.user_id:
-        credits = get_user_credits(req.user_id)
-        if credits <= 0:
-            raise HTTPException(status_code=403, detail="额度不足")
 
     stream = deepseek.chat_stream(
         messages=req.messages,
@@ -98,23 +78,14 @@ async def chat_completions_stream(req: ChatRequest):
     async def sse_generator():
         nonlocal total_tokens
         try:
-            try:
-                async for event in await stream.__aiter__():
-                    total_tokens = event.get("usage", {}).get("total_tokens", total_tokens)
-                    yield f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
-            except TypeError:
-                async for event in stream:
-                    total_tokens = event.get("usage", {}).get("total_tokens", total_tokens)
-                    yield f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
+            async for event in stream:
+                total_tokens = event.get("usage", {}).get("total_tokens", total_tokens)
+                yield f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
         except Exception as e:
             yield f"data: {json.dumps({'type': 'error', 'message': str(e)}, ensure_ascii=False)}\n\n"
         finally:
-            # 流结束后扣减额度
             if total_tokens > 0 and req.user_id:
-                try:
-                    deduct_credits(req.user_id, total_tokens)
-                except ValueError:
-                    pass  # 静默失败，不影响流式响应
+                add_credits(req.user_id, total_tokens)
 
     return StreamingResponse(
         sse_generator(),

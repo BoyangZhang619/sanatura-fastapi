@@ -26,36 +26,17 @@ def get_pool() -> pooling.MySQLConnectionPool:
     return _pool
 
 
-def get_user_credits(user_id: int) -> int:
-    """查询用户剩余额度"""
-    conn = get_pool().get_connection()
-    try:
-        cursor = conn.cursor()
-        cursor.execute("SELECT credits FROM user_account WHERE id = %s", (user_id,))
-        row = cursor.fetchone()
-        return row[0] if row else 0
-    finally:
-        conn.close()
-
-
-def deduct_credits(user_id: int, amount: int) -> int:
-    """扣减额度，返回剩余额度。不足时抛出 ValueError。"""
+def add_credits(user_id: int, amount: int):
+    """累计 tokens 用量（将消耗的 tokens 累加到 credits 上）"""
+    if amount <= 0:
+        return
     conn = get_pool().get_connection()
     try:
         cursor = conn.cursor()
         cursor.execute(
-            "UPDATE user_account SET credits = credits - %s WHERE id = %s AND credits >= %s",
-            (amount, user_id, amount),
+            "UPDATE user_account SET credits = credits + %s WHERE id = %s",
+            (amount, user_id),
         )
         conn.commit()
-        if cursor.rowcount == 0:
-            # 可能额度不足或用户不存在
-            cursor.execute("SELECT credits FROM user_account WHERE id = %s", (user_id,))
-            row = cursor.fetchone()
-            if row is None:
-                raise ValueError("用户不存在")
-            raise ValueError(f"额度不足（当前: {row[0]}, 需要: {amount})")
-        cursor.execute("SELECT credits FROM user_account WHERE id = %s", (user_id,))
-        return cursor.fetchone()[0]
     finally:
         conn.close()
