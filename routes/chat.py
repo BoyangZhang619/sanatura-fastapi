@@ -77,35 +77,13 @@ async def chat_completions_stream(req: ChatRequest):
 
     async def sse_generator():
         nonlocal total_tokens
-        import asyncio
-
-        async def heartbeat(queue: asyncio.Queue):
-            """每 15 秒发一次 SSE 注释心跳，防止代理/网关断连"""
-            while True:
-                await asyncio.sleep(15)
-                await queue.put(": heartbeat\n\n")
-
-        hb_queue: asyncio.Queue = asyncio.Queue()
-        hb_task = asyncio.create_task(heartbeat(hb_queue))
-
         try:
-            while not hb_task.done() or not hb_queue.empty():
-                try:
-                    item = await asyncio.wait_for(hb_queue.get(), timeout=1.0)
-                    yield item
-                except asyncio.TimeoutError:
-                    pass
-                # 从 stream 取数据
-                try:
-                    event = await stream.__anext__()
-                    total_tokens = event.get("usage", {}).get("total_tokens", total_tokens)
-                    yield f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
-                except StopAsyncIteration:
-                    break
+            async for event in stream:
+                total_tokens = event.get("usage", {}).get("total_tokens", total_tokens)
+                yield f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
         except Exception as e:
             yield f"data: {json.dumps({'type': 'error', 'message': str(e)}, ensure_ascii=False)}\n\n"
         finally:
-            hb_task.cancel()
             if total_tokens > 0 and req.user_id:
                 add_credits(req.user_id, total_tokens)
 
